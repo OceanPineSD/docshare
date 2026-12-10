@@ -10,11 +10,14 @@ Live at [docs.tung.digital](https://docs.tung.digital).
 - Each link can ask for an email, allow or block download, and expire on a date.
 - The viewer shows one page at a time. It records time on each page while the tab is visible.
 - The document page lists every visit (email, link, time spent, pages read) and the average time per page.
-- Links can be turned off at any time.
+- Links can be edited or turned off at any time. The URL never changes.
+- Replace the file behind every link with a new PDF. Old versions are kept and can be made live again, and reading stats are split by version.
+- Optional email alert when someone opens a link (one per visitor per link every 6 hours).
+- Viewer protection per link: allow lists, emailed codes, lock to first email, watermark with the viewer's email, and screenshot deterrence.
 
 ## Stack
 
-Node.js, Express, Postgres, and [PDF.js](https://mozilla.github.io/pdf.js/). Files are stored in Postgres, so the only service it needs is a database. No build step.
+Node.js, Express, Postgres, and [PDF.js](https://mozilla.github.io/pdf.js/). Files are stored in Postgres. Email codes and open alerts go out through [Resend](https://resend.com) when `RESEND_API_KEY` is set. No build step.
 
 ## Run it
 

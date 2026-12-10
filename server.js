@@ -6,7 +6,7 @@ import cookieParser from "cookie-parser";
 import express from "express";
 import multer from "multer";
 
-import { getOrCreateSetting, migrate, q } from "./db.js";
+import { getOrCreateSetting, getSetting, migrate, q, setSetting } from "./db.js";
 import * as g from "./guard.js";
 import * as v from "./views.js";
 
@@ -59,6 +59,14 @@ const upload = multer({
 });
 
 const newId = (bytes = 9) => crypto.randomBytes(bytes).toString("base64url");
+const isPdf = (file) => file && file.buffer.subarray(0, 5).toString() === "%PDF-";
+// Runs multer and sends size errors back to `back(req)` instead of a 500.
+const pdfUpload = (back) => (req, res, next) =>
+  upload.single("file")(req, res, (err) => {
+    if (err) return res.redirect(`${back(req)}?error=${encodeURIComponent(`Files must be under ${MAX_UPLOAD_MB} MB.`)}`);
+    next();
+  });
+const publicBase = (req) => (CANONICAL_HOST ? `https://${CANONICAL_HOST}` : `${req.protocol}://${req.get("host")}`);
 const cookieOpts = {
   httpOnly: true,
   sameSite: "lax",
@@ -116,33 +124,89 @@ app.get(
         (select count(*) from views vw join links l on l.id = vw.link_id where l.document_id = d.id)::int as view_count,
         (select max(vw.last_seen_at) from views vw join links l on l.id = vw.link_id where l.document_id = d.id) as last_viewed
       from documents d order by d.created_at desc`);
-    res.send(v.dashboard(rows, req.query.error));
+    const alertEmail = await getSetting("alert_email");
+    res.send(v.dashboard(rows, req.query.error, alertEmail, req.query.saved === "1"));
+  }),
+);
+
+app.post(
+  "/admin/settings",
+  requireAdmin,
+  wrap(async (req, res) => {
+    const email = String(req.body.alert_email || "").trim().toLowerCase();
+    if (email && !isEmail(email)) {
+      return res.redirect(`/admin?error=${encodeURIComponent("Enter a valid email for open alerts.")}`);
+    }
+    await setSetting("alert_email", email);
+    res.redirect("/admin?saved=1");
   }),
 );
 
 app.post(
   "/admin/documents",
   requireAdmin,
-  (req, res, next) =>
-    upload.single("file")(req, res, (err) => {
-      if (err) return res.redirect(`/admin?error=${encodeURIComponent(`Files must be under ${MAX_UPLOAD_MB} MB.`)}`);
-      next();
-    }),
+  pdfUpload(() => "/admin"),
   wrap(async (req, res) => {
     const file = req.file;
-    if (!file || file.buffer.subarray(0, 5).toString() !== "%PDF-") {
-      return res.redirect(`/admin?error=${encodeURIComponent("Upload a PDF file.")}`);
-    }
+    if (!isPdf(file)) return res.redirect(`/admin?error=${encodeURIComponent("Upload a PDF file.")}`);
     const id = newId();
     const title = (req.body.title || "").trim() || file.originalname.replace(/\.pdf$/i, "");
-    await q("insert into documents (id, title, filename, size_bytes) values ($1, $2, $3, $4)", [
-      id,
-      title.slice(0, 200),
-      file.originalname.slice(0, 200),
-      file.size,
-    ]);
-    await q("insert into document_files (document_id, data) values ($1, $2)", [id, file.buffer]);
+    const filename = file.originalname.slice(0, 200);
+    await q(
+      "insert into documents (id, title, filename, size_bytes, current_version) values ($1, $2, $3, $4, 1)",
+      [id, title.slice(0, 200), filename, file.size],
+    );
+    await q(
+      "insert into document_versions (document_id, version, filename, size_bytes, data) values ($1, 1, $2, $3, $4)",
+      [id, filename, file.size, file.buffer],
+    );
     res.redirect(`/admin/documents/${id}`);
+  }),
+);
+
+// Replaces the file behind every link of a document. The old file stays as an
+// earlier version so it can be restored.
+app.post(
+  "/admin/documents/:id/replace",
+  requireAdmin,
+  pdfUpload((req) => `/admin/documents/${req.params.id}`),
+  wrap(async (req, res) => {
+    const doc = (await q("select id from documents where id = $1", [req.params.id])).rows[0];
+    if (!doc) return res.status(404).send(v.notFound());
+    const back = `/admin/documents/${doc.id}`;
+    const file = req.file;
+    if (!isPdf(file)) return res.redirect(`${back}?error=${encodeURIComponent("Upload a PDF file.")}`);
+    const filename = file.originalname.slice(0, 200);
+    const { rows } = await q(
+      `insert into document_versions (document_id, version, filename, size_bytes, data)
+       select $1, coalesce(max(version), 0) + 1, $2, $3, $4 from document_versions where document_id = $1
+       returning version`,
+      [doc.id, filename, file.size, file.buffer],
+    );
+    await q(
+      "update documents set current_version = $2, filename = $3, size_bytes = $4, page_count = null where id = $1",
+      [doc.id, rows[0].version, filename, file.size],
+    );
+    res.redirect(`${back}?replaced=${rows[0].version}`);
+  }),
+);
+
+app.post(
+  "/admin/documents/:id/versions/:version/restore",
+  requireAdmin,
+  wrap(async (req, res) => {
+    const ver = (
+      await q(
+        "select version, filename, size_bytes, page_count from document_versions where document_id = $1 and version = $2",
+        [req.params.id, Number.parseInt(req.params.version, 10) || 0],
+      )
+    ).rows[0];
+    if (!ver) return res.status(404).send(v.notFound());
+    await q(
+      "update documents set current_version = $2, filename = $3, size_bytes = $4, page_count = $5 where id = $1",
+      [req.params.id, ver.version, ver.filename, ver.size_bytes, ver.page_count],
+    );
+    res.redirect(`/admin/documents/${req.params.id}`);
   }),
 );
 
@@ -159,9 +223,19 @@ app.get(
         [doc.id],
       )
     ).rows;
+    const versions = (
+      await q(
+        `select dv.version, dv.filename, dv.size_bytes, dv.page_count, dv.created_at,
+           (select count(*) from views vw join links l on l.id = vw.link_id
+            where l.document_id = dv.document_id and coalesce(vw.version, 1) = dv.version)::int as view_count
+         from document_versions dv where dv.document_id = $1 order by dv.version desc`,
+        [doc.id],
+      )
+    ).rows;
+    const statsVersion = Number.parseInt(req.query.v, 10) || doc.current_version;
     const views = (
       await q(
-        `select vw.id, vw.email, vw.started_at, vw.last_seen_at, l.label,
+        `select vw.id, vw.email, vw.started_at, vw.last_seen_at, l.label, coalesce(vw.version, 1) as version,
            coalesce(sum(pv.duration_ms), 0)::int as total_ms,
            count(pv.page) filter (where pv.duration_ms >= 1000)::int as pages_seen
          from views vw
@@ -180,13 +254,24 @@ app.get(
          from page_views pv
          join views vw on vw.id = pv.view_id
          join links l on l.id = vw.link_id
-         where l.document_id = $1
+         where l.document_id = $1 and coalesce(vw.version, 1) = $2
          group by pv.page order by pv.page`,
-        [doc.id],
+        [doc.id, statsVersion],
       )
     ).rows;
-    const baseUrl = CANONICAL_HOST ? `https://${CANONICAL_HOST}` : `${req.protocol}://${req.get("host")}`;
-    res.send(v.documentPage({ doc, links, views, pages, baseUrl }));
+    res.send(
+      v.documentPage({
+        doc,
+        links,
+        views,
+        pages,
+        versions,
+        statsVersion,
+        baseUrl: publicBase(req),
+        error: req.query.error,
+        replaced: req.query.replaced,
+      }),
+    );
   }),
 );
 
@@ -199,8 +284,8 @@ app.post(
     const allowed = g.parseAllowList(b.allowed_emails).join(", ").slice(0, 2000);
     await q(
       `insert into links (id, document_id, label, require_email, allow_download, expires_at,
-         allowed_emails, verify_email, lock_email, watermark, screen_protect)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+         allowed_emails, verify_email, lock_email, watermark, screen_protect, notify)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [
         newId(6),
         req.params.id,
@@ -213,9 +298,53 @@ app.post(
         b.lock_email === "on",
         b.watermark === "on",
         b.screen_protect === "on",
+        b.notify === "on",
       ],
     );
     res.redirect(`/admin/documents/${req.params.id}`);
+  }),
+);
+
+app.get(
+  "/admin/links/:id/edit",
+  requireAdmin,
+  wrap(async (req, res) => {
+    const link = (
+      await q("select l.*, d.title from links l join documents d on d.id = l.document_id where l.id = $1", [
+        req.params.id,
+      ])
+    ).rows[0];
+    if (!link) return res.status(404).send(v.notFound());
+    res.send(v.editLink(link, publicBase(req)));
+  }),
+);
+
+app.post(
+  "/admin/links/:id",
+  requireAdmin,
+  wrap(async (req, res) => {
+    const b = req.body;
+    const expiresAt = b.expires_on ? new Date(`${b.expires_on}T23:59:59Z`) : null;
+    const { rows } = await q(
+      `update links set label = $2, allowed_emails = $3, expires_at = $4, require_email = $5,
+         verify_email = $6, lock_email = $7, watermark = $8, screen_protect = $9,
+         allow_download = $10, notify = $11
+       where id = $1 returning document_id`,
+      [
+        req.params.id,
+        (b.label || "").trim().slice(0, 120) || "Untitled link",
+        g.parseAllowList(b.allowed_emails).join(", ").slice(0, 2000),
+        expiresAt && !Number.isNaN(expiresAt.getTime()) ? expiresAt : null,
+        b.require_email === "on",
+        b.verify_email === "on",
+        b.lock_email === "on",
+        b.watermark === "on",
+        b.screen_protect === "on",
+        b.allow_download === "on",
+        b.notify === "on",
+      ],
+    );
+    res.redirect(rows[0] ? `/admin/documents/${rows[0].document_id}` : "/admin");
   }),
 );
 
@@ -266,7 +395,7 @@ app.post(
 
 async function getLiveLink(slug) {
   const { rows } = await q(
-    `select l.*, d.title, d.page_count from links l
+    `select l.*, d.title, d.page_count, d.current_version from links l
      join documents d on d.id = l.document_id where l.id = $1`,
     [slug],
   );
@@ -316,16 +445,47 @@ app.get(
       }
     }
     const viewId = newId(12);
-    await q("insert into views (id, link_id, email, user_agent) values ($1, $2, $3, $4)", [
+    const opened = new Date();
+    await q("insert into views (id, link_id, email, user_agent, version) values ($1, $2, $3, $4, $5)", [
       viewId,
       link.id,
       email,
       (req.get("user-agent") || "").slice(0, 300),
+      link.current_version,
     ]);
+    maybeAlert(req, link, email, viewId, opened).catch((err) => console.error("open alert failed:", err.message));
     res.set("Cache-Control", "no-store");
     res.send(v.viewer(link, viewId, email));
   }),
 );
+
+// Emails the owner when a link is opened. One alert per visitor per link every
+// 6 hours, so reloads and page turns don't flood the inbox.
+async function maybeAlert(req, link, email, viewId, opened) {
+  if (!link.notify) return;
+  const to = await getSetting("alert_email");
+  if (!to) return;
+  const { rows } = await q(
+    `select 1 from views where link_id = $1 and email is not distinct from $2 and id <> $3
+       and started_at > now() - interval '6 hours' limit 1`,
+    [link.id, email, viewId],
+  );
+  if (rows.length) return;
+  await g.sendOpenAlert({
+    to,
+    owner: OWNER,
+    who: email || `Someone with the "${link.label}" link`,
+    label: link.label,
+    title: link.title,
+    version: link.current_version,
+    when: opened.toLocaleString("en-US", {
+      dateStyle: "medium",
+      timeStyle: "short",
+      timeZone: process.env.TZ_DISPLAY || "America/New_York",
+    }),
+    adminUrl: `${publicBase(req)}/admin/documents/${link.document_id}`,
+  });
+}
 
 app.post(
   "/d/:slug",
@@ -411,7 +571,7 @@ app.get(
     if (!link) return res.status(404).end();
     const view = (
       await q(
-        "select id from views where id = $1 and link_id = $2 and started_at > now() - interval '12 hours'",
+        "select id, coalesce(version, 1) as version from views where id = $1 and link_id = $2 and started_at > now() - interval '12 hours'",
         [req.query.v, link.id],
       )
     ).rows[0];
@@ -421,9 +581,10 @@ app.get(
     if (!download && !link.allow_download && req.get("sec-fetch-dest") === "document") {
       return res.status(403).send(v.notFound());
     }
+    // Serve the version this visit started on, so a replace mid-read can't mix files.
     const { rows } = await q(
-      "select f.data, d.filename from document_files f join documents d on d.id = f.document_id where f.document_id = $1",
-      [link.document_id],
+      "select data, filename from document_versions where document_id = $1 and version = $2",
+      [link.document_id, view.version],
     );
     if (!rows[0]) return res.status(404).end();
     res.set({
@@ -447,7 +608,8 @@ app.post(
     const pages = Number.parseInt(req.body?.pages, 10);
     const view = (
       await q(
-        `select vw.id, l.document_id from views vw join links l on l.id = vw.link_id where vw.id = $1`,
+        `select vw.id, l.document_id, coalesce(vw.version, 1) as version
+         from views vw join links l on l.id = vw.link_id where vw.id = $1`,
         [req.params.viewId],
       )
     ).rows[0];
@@ -459,10 +621,14 @@ app.post(
     );
     await q("update views set last_seen_at = now() where id = $1", [view.id]);
     if (pages >= 1 && pages <= 2000) {
-      await q("update documents set page_count = $2 where id = $1 and page_count is null", [
-        view.document_id,
-        pages,
-      ]);
+      await q(
+        "update document_versions set page_count = $3 where document_id = $1 and version = $2 and page_count is null",
+        [view.document_id, view.version, pages],
+      );
+      await q(
+        "update documents set page_count = $3 where id = $1 and current_version = $2 and page_count is null",
+        [view.document_id, view.version, pages],
+      );
     }
     res.status(204).end();
   }),

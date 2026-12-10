@@ -73,14 +73,23 @@ export function sameHash(a, b) {
 
 // ---------- email ----------
 
-export async function sendCodeEmail({ to, code, title, owner }) {
+async function sendEmail({ to, subject, text, html, owner }) {
   if (process.env.DEV_LOG_CODES === "1") {
-    console.log(`[dev] code for ${to}: ${code}`);
+    console.log(`[dev] email to ${to}: ${subject}`);
     return;
   }
   const key = process.env.RESEND_API_KEY;
   if (!key) throw new Error("RESEND_API_KEY is not set");
   const from = process.env.EMAIL_FROM || `${owner} <docs@tung.digital>`;
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ from, to: [to], subject, text, html }),
+  });
+  if (!res.ok) throw new Error(`Resend ${res.status}: ${await res.text()}`);
+}
+
+export async function sendCodeEmail({ to, code, title, owner }) {
   const text = [
     `Your code to open "${title}" is ${code}.`,
     "",
@@ -95,12 +104,24 @@ export async function sendCodeEmail({ to, code, title, owner }) {
 <p>It expires in 10 minutes. If you didn't ask for it, you can ignore this email.</p>
 <p>${escapeHtml(owner)}</p>
 </div>`;
-  const res = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ from, to: [to], subject: `${code} is your code for ${title}`, text, html }),
-  });
-  if (!res.ok) throw new Error(`Resend ${res.status}: ${await res.text()}`);
+  await sendEmail({ to, subject: `${code} is your code for ${title}`, text, html, owner });
+}
+
+// Tells the owner that someone opened a link.
+export async function sendOpenAlert({ to, owner, who, label, title, version, when, adminUrl }) {
+  const text = [
+    `${who} opened "${title}" (version ${version}).`,
+    `Link: ${label}`,
+    `Time: ${when}`,
+    "",
+    `See their pages and reading time: ${adminUrl}`,
+  ].join("\n");
+  const html = `<div style="font-family:system-ui,sans-serif;font-size:16px;line-height:1.5;color:#13212e">
+<p><strong>${escapeHtml(who)}</strong> opened <strong>${escapeHtml(title)}</strong> (version ${version}).</p>
+<p>Link: ${escapeHtml(label)}<br>Time: ${escapeHtml(when)}</p>
+<p><a href="${escapeHtml(adminUrl)}" style="color:#1e5b4c">See their pages and reading time</a></p>
+</div>`;
+  await sendEmail({ to, subject: `${who} opened ${title}`, text, html, owner });
 }
 
 const escapeHtml = (s) =>

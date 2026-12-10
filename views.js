@@ -63,12 +63,13 @@ export function login(error) {
   });
 }
 
-export function dashboard(docs, error) {
+export function dashboard(docs, error, alertEmail, saved) {
   const rows = docs.length
     ? docs
         .map(
           (d) => `<tr>
       <td><a href="/admin/documents/${d.id}">${esc(d.title)}</a></td>
+      <td class="num">v${d.current_version}</td>
       <td class="num">${d.page_count ?? ""}</td>
       <td class="num">${d.view_count}</td>
       <td class="when">${d.last_viewed ? fmtDate(d.last_viewed) : '<span class="muted">Not opened yet</span>'}</td>
@@ -76,7 +77,7 @@ export function dashboard(docs, error) {
     </tr>`,
         )
         .join("")
-    : `<tr><td colspan="5" class="empty">Upload a PDF to create your first share link.</td></tr>`;
+    : `<tr><td colspan="6" class="empty">Upload a PDF to create your first share link.</td></tr>`;
 
   return adminShell(
     "Documents",
@@ -90,13 +91,43 @@ export function dashboard(docs, error) {
   ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ""}
 </section>
 <table class="data">
-  <thead><tr><th>Title</th><th class="num">Pages</th><th class="num">Visits</th><th>Last opened</th><th>Added</th></tr></thead>
+  <thead><tr><th>Title</th><th class="num">Version</th><th class="num">Pages</th><th class="num">Visits</th><th>Last opened</th><th>Added</th></tr></thead>
   <tbody>${rows}</tbody>
-</table>`,
+</table>
+
+<section>
+  <h2>Open alerts</h2>
+  <form method="post" action="/admin/settings" class="upload-form">
+    <label>Email me when someone opens a link <input type="email" name="alert_email" value="${esc(alertEmail || "")}" placeholder="Leave blank to turn alerts off" maxlength="254"></label>
+    <button type="submit">Save</button>
+  </form>
+  <p class="muted small-text">${
+    saved ? "Saved." : alertEmail ? "One email per visitor per link every 6 hours. Each link can turn alerts off." : "Alerts are off."
+  }</p>
+</section>`,
   );
 }
 
-export function documentPage({ doc, links, views, pages, baseUrl }) {
+// The settings shared by the create and edit forms. `l` is an existing link,
+// or null for the defaults of a new one.
+function linkFields(l) {
+  const on = (key, fallback) => ((l ? l[key] : fallback) ? " checked" : "");
+  const expires = l?.expires_at ? new Date(l.expires_at).toISOString().slice(0, 10) : "";
+  return `<label class="grow">Who is it for? <input name="label" value="${esc(l?.label || "")}" placeholder="e.g. Jane Park, Sequoia" maxlength="120" required></label>
+    <label>Expires <input type="date" name="expires_on" value="${expires}"></label>
+    <label class="full">Allowed emails or domains <input name="allowed_emails" value="${esc(l?.allowed_emails || "")}" placeholder="jane@fund.com, fund.com. Listed emails skip the code. Leave blank to allow anyone who verifies." maxlength="2000"></label>
+    <fieldset class="checks">
+      <label class="check"><input type="checkbox" name="require_email"${on("require_email", true)}> Ask for email</label>
+      <label class="check"><input type="checkbox" name="verify_email"${on("verify_email", true)}> Email a code to unlisted emails</label>
+      <label class="check"><input type="checkbox" name="lock_email"${on("lock_email", true)}> Lock to first email</label>
+      <label class="check"><input type="checkbox" name="watermark"${on("watermark", true)}> Watermark pages</label>
+      <label class="check"><input type="checkbox" name="screen_protect"${on("screen_protect", true)}> Screenshot protection</label>
+      <label class="check"><input type="checkbox" name="allow_download"${on("allow_download", false)}> Allow download</label>
+      <label class="check"><input type="checkbox" name="notify"${on("notify", true)}> Email me when opened</label>
+    </fieldset>`;
+}
+
+export function documentPage({ doc, links, views, pages, versions, statsVersion, baseUrl, error, replaced }) {
   const now = new Date();
   const linkRows = links.length
     ? links
@@ -117,6 +148,7 @@ export function documentPage({ doc, links, views, pages, baseUrl }) {
             l.watermark ? "Watermark" : null,
             l.screen_protect ? "Screenshot protection" : null,
             l.allow_download ? "Download on" : null,
+            l.notify ? null : "Alerts off",
             l.expires_at ? `Expires ${fmtDay(l.expires_at)}` : null,
           ]
             .filter(Boolean)
@@ -128,7 +160,7 @@ export function documentPage({ doc, links, views, pages, baseUrl }) {
       <td class="muted small-text">${rules}</td>
       <td class="num">${l.view_count}</td>
       <td>${status}</td>
-      <td class="actions"><form method="post" action="/admin/links/${l.id}/toggle"><button class="link-btn" type="submit">${l.disabled ? "Turn on" : "Turn off"}</button></form>${
+      <td class="actions"><a href="/admin/links/${l.id}/edit">Edit</a><form method="post" action="/admin/links/${l.id}/toggle"><button class="link-btn" type="submit">${l.disabled ? "Turn on" : "Turn off"}</button></form>${
         l.locked_email
           ? `<form method="post" action="/admin/links/${l.id}/unlock"><button class="link-btn" type="submit">Unlock</button></form>`
           : ""
@@ -138,20 +170,22 @@ export function documentPage({ doc, links, views, pages, baseUrl }) {
         .join("")
     : `<tr><td colspan="6" class="empty">Create a link for each person or firm, so you can tell who read what.</td></tr>`;
 
-  const total = doc.page_count || Math.max(0, ...pages.map((p) => p.page));
+  const pagesByVersion = Object.fromEntries(versions.map((x) => [x.version, x.page_count]));
   const viewRows = views.length
     ? views
-        .map(
-          (vw) => `<tr>
+        .map((vw) => {
+          const total = pagesByVersion[vw.version];
+          return `<tr>
       <td>${vw.email ? esc(vw.email) : '<span class="muted">No email asked</span>'}</td>
       <td>${esc(vw.label)}</td>
+      <td class="num">v${vw.version}</td>
       <td class="when">${fmtDate(vw.started_at)}</td>
       <td class="num">${fmtDuration(vw.total_ms)}</td>
       <td class="num">${vw.pages_seen}${total ? ` of ${total}` : ""}</td>
-    </tr>`,
-        )
+    </tr>`;
+        })
         .join("")
-    : `<tr><td colspan="5" class="empty">Visits show up here once someone opens a link.</td></tr>`;
+    : `<tr><td colspan="6" class="empty">Visits show up here once someone opens a link.</td></tr>`;
 
   const maxAvg = Math.max(1, ...pages.map((p) => p.avg_ms));
   const pageBars = pages.length
@@ -164,30 +198,50 @@ export function documentPage({ doc, links, views, pages, baseUrl }) {
       </li>`,
         )
         .join("")}</ol>`
-    : `<p class="empty">Average time per page appears after the first visit.</p>`;
+    : `<p class="empty">No reading time recorded for version ${statsVersion} yet.</p>`;
+  const versionPicker =
+    versions.length > 1
+      ? `<nav class="version-picker" aria-label="Version for time per page">${versions
+          .map((x) =>
+            x.version === statsVersion
+              ? `<span aria-current="true">v${x.version}</span>`
+              : `<a href="/admin/documents/${doc.id}?v=${x.version}">v${x.version}</a>`,
+          )
+          .join("")}</nav>`
+      : "";
+
+  const versionRows = versions
+    .map(
+      (x) => `<tr class="${x.version === doc.current_version ? "" : "inactive"}">
+      <td class="num">v${x.version}</td>
+      <td>${esc(x.filename)}</td>
+      <td class="num">${fmtSize(x.size_bytes)}</td>
+      <td class="num">${x.page_count ?? ""}</td>
+      <td class="when">${fmtDate(x.created_at)}</td>
+      <td class="num">${x.view_count}</td>
+      <td class="actions">${
+        x.version === doc.current_version
+          ? "Live on all links"
+          : `<form method="post" action="/admin/documents/${doc.id}/versions/${x.version}/restore"><button class="link-btn" type="submit">Make live</button></form>`
+      }</td>
+    </tr>`,
+    )
+    .join("");
 
   return adminShell(
     doc.title,
     `<p class="crumb"><a href="/admin">Documents</a></p>
 <div class="doc-head">
   <h1>${esc(doc.title)}</h1>
-  <p class="muted">${esc(doc.filename)}, ${fmtSize(doc.size_bytes)}${doc.page_count ? `, ${doc.page_count} pages` : ""}</p>
+  <p class="muted">v${doc.current_version}: ${esc(doc.filename)}, ${fmtSize(doc.size_bytes)}${doc.page_count ? `, ${doc.page_count} pages` : ""}</p>
 </div>
+${error ? `<p class="error" role="alert">${esc(error)}</p>` : ""}
+${replaced ? `<p class="notice" role="status">Version ${esc(replaced)} is now live on every link. Visitors see it the next time they open their link.</p>` : ""}
 
 <section>
   <h2>Links</h2>
   <form method="post" action="/admin/documents/${doc.id}/links" class="link-form">
-    <label class="grow">Who is it for? <input name="label" placeholder="e.g. Jane Park, Sequoia" maxlength="120" required></label>
-    <label>Expires <input type="date" name="expires_on"></label>
-    <label class="full">Allowed emails or domains <input name="allowed_emails" placeholder="jane@fund.com, fund.com. Listed emails skip the code. Leave blank to allow anyone who verifies." maxlength="2000"></label>
-    <fieldset class="checks">
-      <label class="check"><input type="checkbox" name="require_email" checked> Ask for email</label>
-      <label class="check"><input type="checkbox" name="verify_email" checked> Email a code to unlisted emails</label>
-      <label class="check"><input type="checkbox" name="lock_email" checked> Lock to first email</label>
-      <label class="check"><input type="checkbox" name="watermark" checked> Watermark pages</label>
-      <label class="check"><input type="checkbox" name="screen_protect" checked> Screenshot protection</label>
-      <label class="check"><input type="checkbox" name="allow_download"> Allow download</label>
-    </fieldset>
+    ${linkFields(null)}
     <button type="submit">Create link</button>
   </form>
   <table class="data">
@@ -200,15 +254,29 @@ export function documentPage({ doc, links, views, pages, baseUrl }) {
   <div>
     <h2>Visits</h2>
     <table class="data">
-      <thead><tr><th>Email</th><th>Link</th><th>Opened</th><th class="num">Time</th><th class="num">Pages</th></tr></thead>
+      <thead><tr><th>Email</th><th>Link</th><th class="num">Version</th><th>Opened</th><th class="num">Time</th><th class="num">Pages</th></tr></thead>
       <tbody>${viewRows}</tbody>
     </table>
   </div>
   <div>
     <h2>Time per page</h2>
-    <p class="muted small">Average across visits</p>
+    <p class="muted small">Average across visits to version ${statsVersion}</p>
+    ${versionPicker}
     ${pageBars}
   </div>
+</section>
+
+<section>
+  <h2>File versions</h2>
+  <form method="post" action="/admin/documents/${doc.id}/replace" enctype="multipart/form-data" class="upload-form">
+    <label>Replace with a new PDF <input name="file" type="file" accept="application/pdf" required></label>
+    <button type="submit">Upload new version</button>
+  </form>
+  <p class="muted small-text">Every link keeps its URL and settings. Older versions stay here, so you can make one live again.</p>
+  <table class="data">
+    <thead><tr><th class="num">Version</th><th>File</th><th class="num">Size</th><th class="num">Pages</th><th>Uploaded</th><th class="num">Visits</th><th></th></tr></thead>
+    <tbody>${versionRows}</tbody>
+  </table>
 </section>
 
 <p class="danger-zone"><a href="/admin/documents/${doc.id}/delete">Delete this document</a></p>
@@ -219,6 +287,23 @@ document.querySelectorAll(".copy").forEach((b) => b.addEventListener("click", as
   setTimeout(() => (b.textContent = "Copy"), 1500);
 }));
 </script>`,
+  );
+}
+
+export function editLink(link, baseUrl) {
+  return adminShell(
+    `Edit ${link.label}`,
+    `<p class="crumb"><a href="/admin/documents/${link.document_id}">${esc(link.title)}</a></p>
+<h1>Edit link</h1>
+<p class="muted">${esc(`${baseUrl}/d/${link.id}`)}. The URL stays the same.</p>
+<form method="post" action="/admin/links/${link.id}" class="link-form">
+  ${linkFields(link)}
+  <div class="inline-actions">
+    <button type="submit">Save changes</button>
+    <a href="/admin/documents/${link.document_id}">Cancel</a>
+  </div>
+</form>
+${link.locked_email ? `<p class="muted small-text">Locked to ${esc(link.locked_email)}. Use Unlock on the document page to let a new email in.</p>` : ""}`,
   );
 }
 
